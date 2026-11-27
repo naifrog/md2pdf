@@ -1,6 +1,6 @@
 [package]
 name = "md2pdf-rs"
-version = "0.2.0"
+version = "4.1.0"
 edition = "2021"
 description = "Minimal replica of Obsidian's built-in PDF export: markdown in, pretty PDF out (Rust version)"
 

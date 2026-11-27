@@ -30,9 +30,12 @@ struct Cli {
     scale: f64,
     title: bool,
     chrome: Option<PathBuf>,
+    page_numbers: bool,
+    outline: bool,
+    check: bool,
 }
 
-const USAGE: &str = "usage: md2pdf-rs <input.md> [output.pdf] [--format A4] [--margin default|minimal|none] [--landscape] [--scale 1] [--title] [--chrome <path>]";
+const USAGE: &str = "usage: md2pdf-rs <input.md> [output.pdf] [--format A4] [--margin default|minimal|none] [--landscape] [--scale 1] [--title] [--page-numbers] [--no-outline] [--chrome <path>] [--check]";
 
 /// 解析命令行参数。
 ///
@@ -50,6 +53,9 @@ fn parse_cli() -> Result<Cli, Box<dyn Error>> {
         scale: 1.0,
         title: false,
         chrome: None,
+        page_numbers: false,
+        outline: true,
+        check: false,
     };
     let mut positional: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -57,6 +63,9 @@ fn parse_cli() -> Result<Cli, Box<dyn Error>> {
         match a.as_str() {
             "--landscape" => cli.landscape = true,
             "--title" => cli.title = true,
+            "--page-numbers" => cli.page_numbers = true,
+            "--no-outline" => cli.outline = false,
+            "--check" => cli.check = true,
             "--format" => cli.format = args.next().ok_or("--format needs a value")?,
             "--margin" => cli.margin = args.next().ok_or("--margin needs a value")?,
             "--scale" => {
@@ -314,12 +323,192 @@ fn autolink_text(text: &str, events: &mut Vec<Event>) {
     }
 }
 
+/// 转义一行表格源码中公式内的竖线。
+///
+/// 表格单元格里的 $...$ 若含未转义的 |(绝对值符号),会被解析器
+/// 当成列分隔符,公式被拆散且不报错。此函数在解析前把公式内、
+/// 行内代码外的 | 改写为 \|,与 GFM 的表格规则一致。
+fn escape_pipes_in_table_row(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_code = false;
+    let mut in_math = false;
+    let mut prev = '\0';
+    for c in line.chars() {
+        match c {
+            '`' => {
+                in_code = !in_code;
+                out.push(c);
+            }
+            '$' if !in_code && prev != '\\' => {
+                in_math = !in_math;
+                out.push(c);
+            }
+            '|' if in_math && prev != '\\' => out.push_str("\\|"),
+            _ => out.push(c),
+        }
+        prev = c;
+    }
+    out
+}
+
+/// 对全文的表格行应用 escape_pipes_in_table_row。
+///
+/// 只处理行首为 | 的行;围栏代码块与块级公式 $$ 内部的行原样保留,
+/// 避免改动代码示例与多行公式的内容。
+fn fix_table_math(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut in_fence = false;
+    let mut in_display = false;
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+        }
+        let was_display = in_display;
+        if line.matches("$$").count() % 2 == 1 {
+            in_display = !in_display;
+        }
+        if !in_fence && !was_display && !in_display && t.starts_with('|') {
+            out.push_str(&escape_pipes_in_table_row(line));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// 按未转义的 | 切分表格行并统计列数。
+/// 首尾都有竖线时列数是竖线数减一,只有一端有时相等,都没有时加一。
+fn count_table_cells(line: &str) -> usize {
+    let mut pipes = 0usize;
+    let mut prev = '\0';
+    for c in line.chars() {
+        if c == '|' && prev != '\\' {
+            pipes += 1;
+        }
+        prev = c;
+    }
+    match (line.trim_start().starts_with('|'), line.trim_end().ends_with('|')) {
+        (true, true) => pipes - 1,
+        (true, false) | (false, true) => pipes,
+        (false, false) => pipes + 1,
+    }
+}
+
+/// 判断一行是否为表格的分隔行(每列形如 ---、:---:)。
+fn is_delimiter_row(line: &str) -> bool {
+    line.split('|')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .all(|s| s.chars().all(|c| c == '-' || c == ':') && s.contains('-'))
+}
+
+/// 统计一行中行内代码之外、未转义的 $ 个数。
+fn count_dollars(line: &str) -> usize {
+    let mut n = 0;
+    let mut in_code = false;
+    let mut prev = '\0';
+    for c in line.chars() {
+        match c {
+            '`' => in_code = !in_code,
+            '$' if !in_code && prev != '\\' => n += 1,
+            _ => {}
+        }
+        prev = c;
+    }
+    n
+}
+
+/// 提取一行中的 Markdown 图片路径。
+fn image_paths(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(i) = rest.find("![") {
+        let after = &rest[i..];
+        let Some(close) = after.find("](") else { break };
+        let after = &after[close + 2..];
+        let Some(end) = after.find(')') else { break };
+        out.push(after[..end].trim());
+        rest = &after[end..];
+    }
+    out
+}
+
+/// 导出前诊断:检查会静默损坏输出的三类问题,每条带源文件行号。
+///
+/// 覆盖块级与行内公式未闭合、表格行列数与表头不一致、本地图片
+/// 不存在。货币写法如 $5 与 $10 成对出现不会触发公式告警;
+/// 诊断只提示不拦截,导出照常进行,--check 模式下则只诊断。
+fn diagnose(src: &str, input_dir: &Path) -> Vec<String> {
+    let mut issues = Vec::new();
+    let mut in_fence = false;
+    let mut display_start: Option<usize> = None;
+    let mut header_cells: Option<usize> = None;
+    for (idx, line) in src.lines().enumerate() {
+        let n = idx + 1;
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            header_cells = None;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if line.matches("$$").count() % 2 == 1 {
+            display_start = if display_start.is_none() { Some(n) } else { None };
+            header_cells = None;
+            continue;
+        }
+        if display_start.is_some() {
+            continue;
+        }
+        if count_dollars(line) % 2 == 1 {
+            issues.push(format!("第 {n} 行:行内公式 $ 可能未闭合"));
+        }
+        if t.starts_with('|') {
+            if !is_delimiter_row(line) {
+                let cells = count_table_cells(line);
+                match header_cells {
+                    None => header_cells = Some(cells),
+                    Some(h) if cells != h => issues.push(format!(
+                        "第 {n} 行:表格行有 {cells} 列,与表头 {h} 列不一致(公式中的 | 请写成 \\| 或 \\lvert/\\rvert)"
+                    )),
+                    _ => {}
+                }
+            }
+        } else if !t.is_empty() {
+            header_cells = None;
+        }
+        for p in image_paths(line) {
+            if p.starts_with("http://") || p.starts_with("https://") || p.starts_with("data:") {
+                continue;
+            }
+            let full = if Path::new(p).is_absolute() {
+                PathBuf::from(p)
+            } else {
+                input_dir.join(p)
+            };
+            if !full.exists() {
+                issues.push(format!("第 {n} 行:图片不存在:{p}"));
+            }
+        }
+    }
+    if let Some(s) = display_start {
+        issues.push(format!("第 {s} 行:块级公式 $$ 未闭合"));
+    }
+    issues
+}
+
 /// 把 Markdown 源码渲染为正文 HTML。
 ///
 /// 在 pulldown-cmark 的事件流上做三处改写:代码块换成 syntect 高亮,
 /// 公式包上定界符(渲染在页面阶段),链接之外的裸链接成链。
+/// 解析前先经 fix_table_math 转义表格公式内的竖线。
 /// callout 占位符段落在此保持原样,替换由 render_body 完成。
 fn md_to_html(src: &str) -> String {
+    let src = &fix_table_math(src);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -367,20 +556,19 @@ fn md_to_html(src: &str) -> String {
     html
 }
 
-/// 读入 Markdown 并生成正文 HTML:剥 front matter,转 callout,
+/// 由 Markdown 原文生成正文 HTML:剥 front matter,转 callout,
 /// 渲染后把占位符替换为 callout 的 HTML。
 ///
-/// with_title 为真时在正文前加一级标题,内容是输入文件的主名,
-/// 对应 Obsidian 导出的文件名标题开关。
-///
-/// 失败:输入文件不存在或不可读时返回 Err。
-fn render_body(input: &Path, with_title: bool) -> Result<String, Box<dyn Error>> {
-    let raw = std::fs::read_to_string(input)?;
-    let (src, callouts) = convert_callouts(&strip_frontmatter(&raw));
+/// 独占一段的图片打上 fig 类,供样式表把图片与紧随的图注
+/// 保持在同一页。with_title 为真时在正文前加一级标题,
+/// 内容是输入文件的主名,对应 Obsidian 导出的文件名标题开关。
+fn render_body(input: &Path, raw: &str, with_title: bool) -> Result<String, Box<dyn Error>> {
+    let (src, callouts) = convert_callouts(&strip_frontmatter(raw));
     let mut body = md_to_html(&src);
     for (i, c) in callouts.iter().enumerate() {
         body = body.replace(&format!("<p>MD2PDFCALLOUT{i}</p>"), c);
     }
+    body = body.replace("<p><img ", "<p class=\"fig\"><img ");
     if with_title {
         let name = input.file_stem().unwrap_or_default().to_string_lossy();
         body = format!("<h1>{}</h1>\n{body}", escape_html(&name));
@@ -468,7 +656,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     let output = cli.output.clone().unwrap_or_else(|| cli.input.with_extension("pdf"));
     let input_dir = cli.input.canonicalize()?.parent().unwrap().to_path_buf();
 
-    let body = render_body(&cli.input, cli.title)?;
+    let raw = std::fs::read_to_string(&cli.input)?;
+    let issues = diagnose(&raw, &input_dir);
+    if cli.check {
+        for i in &issues {
+            println!("{i}");
+        }
+        if issues.is_empty() {
+            println!("未发现问题");
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
+    for i in &issues {
+        eprintln!("warning: {i}");
+    }
+
+    let body = render_body(&cli.input, &raw, cli.title)?;
     let css = ASSETS.get_file("style.css").unwrap().contents_utf8().unwrap();
 
     // 在临时目录组装页面:解压内嵌资源并写出 index.html,再以 file://
@@ -555,7 +759,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::thread::sleep(Duration::from_millis(300));
         let pdf = tab.print_to_pdf(Some(headless_chrome::types::PrintToPdfOptions {
             landscape: Some(cli.landscape),
-            display_header_footer: Some(false),
+            display_header_footer: Some(cli.page_numbers),
+            header_template: Some("<span></span>".to_string()),
+            footer_template: Some(
+                "<div style=\"font-size: 9px; width: 100%; text-align: center; color: #999;\"><span class=\"pageNumber\"></span> / <span class=\"totalPages\"></span></div>"
+                    .to_string(),
+            ),
+            generate_document_outline: Some(cli.outline),
             print_background: Some(true),
             scale: Some(cli.scale.clamp(0.1, 2.0)),
             paper_width: Some(pw),
