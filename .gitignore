@@ -1,0 +1,6 @@
+/target/
+/build/
+context/
+*.pdf
+/md2pdf-rs
+/md2pdf-rs.exe

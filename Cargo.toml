@@ -1,0 +1,19 @@
+[package]
+name = "md2pdf-rs"
+version = "0.2.0"
+edition = "2021"
+description = "Minimal replica of Obsidian's built-in PDF export: markdown in, pretty PDF out (Rust version)"
+
+[dependencies]
+pulldown-cmark = "0.13"
+syntect = { version = "5", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "html", "regex-fancy"] }
+headless_chrome = "1"
+include_dir = "0.7"
+
+# size-first release profile: this is a batch converter, throughput is not the point
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
