@@ -10,7 +10,7 @@ syntect = { version = "5", default-features = false, features = ["parsing", "def
 headless_chrome = "1"
 include_dir = "0.7"
 
-# size-first release profile: this is a batch converter, throughput is not the point
+# 体积优先的发布配置:本工具是批处理转换器,吞吐不敏感
 [profile.release]
 opt-level = "z"
 lto = true

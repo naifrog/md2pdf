@@ -1,11 +1,10 @@
-// md2pdf-rs — minimal replica of Obsidian's built-in PDF export, in Rust.
-// Same pipeline as the original: markdown -> reading-view-styled HTML ->
-// Chromium printToPDF. Differences from the Node version: pulldown-cmark
-// renders, syntect highlights, KaTeX runs in-page, and headless_chrome
-// drives a locally installed Chrome/Edge over CDP.
-//
-// Usage: md2pdf-rs <input.md> [output.pdf] [--format A4] [--margin default|minimal|none]
-//        [--landscape] [--scale 1] [--title] [--chrome <path-to-chrome>]
+//! md2pdf-rs:Obsidian 内置 PDF 导出的最小复刻(Rust 版)。
+//!
+//! 管线与原版一致:Markdown 渲成带阅读视图样式的 HTML,再走 Chromium 的
+//! printToPDF。渲染用 pulldown-cmark,代码高亮用 syntect,公式由页面内的
+//! KaTeX 渲染,打印由 headless_chrome 通过 CDP 驱动本机的 Chrome/Edge。
+//!
+//! 用法见仓库 README 与 docs/reference.md。
 
 use headless_chrome::{Browser, LaunchOptions};
 use include_dir::{include_dir, Dir};
@@ -18,6 +17,8 @@ use syntect::highlighting::ThemeSet;
 use syntect::html::highlighted_html_for_string;
 use syntect::parsing::SyntaxSet;
 
+// 运行时资源(样式表与 KaTeX)在编译期整目录嵌入二进制,
+// 运行时解压到临时目录使用,见 main 的组装阶段。
 static ASSETS: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/assets");
 
 struct Cli {
@@ -33,7 +34,12 @@ struct Cli {
 
 const USAGE: &str = "usage: md2pdf-rs <input.md> [output.pdf] [--format A4] [--margin default|minimal|none] [--landscape] [--scale 1] [--title] [--chrome <path>]";
 
-// Hand-rolled on purpose: clap costs more binary size than this whole parser.
+/// 解析命令行参数。
+///
+/// 参数解析手写而不引入 clap:本工具把二进制体积当作硬指标,
+/// clap 及其派生宏的体积比这段解析代码本身还大。
+///
+/// 失败:选项缺值、未知选项或缺少输入文件时返回 Err,消息附带用法说明。
 fn parse_cli() -> Result<Cli, Box<dyn Error>> {
     let mut cli = Cli {
         input: PathBuf::new(),
@@ -79,14 +85,20 @@ fn parse_cli() -> Result<Cli, Box<dyn Error>> {
     Ok(cli)
 }
 
+/// 转义 HTML 文本内容中的 &, <, >。
+///
+/// 只用于文本节点与标题等不带属性引号的场合(callout 标题、公式原文、
+/// 文件名标题),这些场合不需要转义引号。
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
-/// Build a standards-compliant file:// URL from a filesystem path.
-/// Plain string concatenation breaks cross-platform: Windows paths carry
-/// backslashes, canonicalize() adds a \\?\ verbatim prefix there, and
-/// spaces / non-ASCII bytes (e.g. Chinese folder names) must be %-encoded.
+/// 把文件系统路径转换成合规的 file:// URL。
+///
+/// 不能直接拼接字符串,原因有三:Windows 路径用反斜杠;canonicalize
+/// 在 Windows 上返回带 \\?\ 前缀的逐字路径;空格与非 ASCII 字节
+/// (如中文目录名)必须做百分号编码。UNC 路径返回 file://主机/ 形式,
+/// 其余返回 file:/// 形式。
 fn path_to_file_url(p: &Path) -> String {
     let raw = p.to_string_lossy().replace('\\', "/");
     let raw = match raw.strip_prefix("//?/UNC/") {
@@ -115,7 +127,11 @@ fn path_to_file_url(p: &Path) -> String {
     }
 }
 
-/// YAML front matter is metadata, not body text (Obsidian hides it in print too)
+/// 剥离文档开头的 YAML front matter。
+///
+/// front matter 是元数据而非正文,Obsidian 打印时同样不输出。
+/// 判定从严:仅当首行是 --- 且后续存在 --- 或 ... 结束行时才剥离;
+/// 不满足时原样返回,避免误删以分隔线开头的正文。
 fn strip_frontmatter(src: &str) -> String {
     let mut lines = src.lines();
     if lines.next().map(|l| l.trim()) != Some("---") {
@@ -130,14 +146,20 @@ fn strip_frontmatter(src: &str) -> String {
     src.to_string()
 }
 
+// 与 Obsidian 内置 callout 对齐的 13 种类型,匹配时不区分大小写。
 const CALLOUT_TYPES: [&str; 13] = [
     "note", "tip", "warning", "danger", "info", "quote", "example", "abstract", "question",
     "success", "failure", "todo", "bug",
 ];
 
-/// Obsidian callouts: a blockquote whose first line is [!type] Title.
-/// Rendered separately, then substituted into the final HTML via placeholders
-/// (keeps block-level HTML out of the markdown parser's way).
+/// 转换 Obsidian callout:首行形如 [!type] 标题的引用块。
+///
+/// callout 单独渲染成 HTML 后不直接写回源码,而是以占位符段落代替,
+/// 正文渲染完成后再替换回来。直接混入块级 HTML 会被解析器按空行
+/// 切分,产生破损的标签嵌套。
+///
+/// 约束:只识别行首为 > 且首行带 [!type] 的块;嵌套 callout 不处理。
+/// 返回处理后的源码与按占位符序号排列的 callout HTML。
 fn convert_callouts(src: &str) -> (String, Vec<String>) {
     let lines: Vec<&str> = src.lines().collect();
     let mut out: Vec<String> = Vec::new();
@@ -189,11 +211,17 @@ fn convert_callouts(src: &str) -> (String, Vec<String>) {
     (out.join("\n"), rendered)
 }
 
+/// 全局只加载一次的语法库与主题库(二者加载开销都不小)。
+/// 主题固定 InspiredGitHub,与 assets/style.css 的代码块底色配套。
 fn syntaxes() -> &'static (SyntaxSet, ThemeSet) {
     static SS: OnceLock<(SyntaxSet, ThemeSet)> = OnceLock::new();
     SS.get_or_init(|| (SyntaxSet::load_defaults_newlines(), ThemeSet::load_defaults()))
 }
 
+/// 把代码块渲染成带行内样式的高亮 HTML。
+///
+/// 语言名取围栏标注的第一个词。失败回退:语言未识别或高亮出错时
+/// 按纯文本转义输出,单块代码的问题不让整篇转换失败。
 fn highlight(code: &str, kind: &CodeBlockKind) -> String {
     let (ss, ts) = syntaxes();
     let lang = match kind {
@@ -209,10 +237,14 @@ fn highlight(code: &str, kind: &CodeBlockKind) -> String {
         .unwrap_or_else(|_| format!("<pre><code>{}</code></pre>", escape_html(code)))
 }
 
-/// Bare-URL autolinking, Obsidian/markdown-it linkify style (pulldown-cmark
-/// has no linkify): plain-text http(s):// and www. runs become real links.
-/// GFM trimming rules: the URL is the run of ASCII graphic characters,
-/// minus trailing sentence punctuation and unbalanced closing brackets.
+/// 裸链接自动成链,行为对齐 Obsidian 与 markdown-it 的 linkify
+/// (pulldown-cmark 没有 linkify,其实测开启 GFM 也不成链,故手写)。
+///
+/// 切分规则按 GFM:URL 是连续的 ASCII 图形字符,尾部去掉句子标点
+/// 与不配平的右括号。www. 开头的链接目标补 http:// 前缀。
+///
+/// 调用方义务:只能对链接与代码之外的文本事件调用,见 md_to_html
+/// 中 link_depth 的维护;重复成链会产生嵌套的 a 标签。
 fn autolink_text(text: &str, events: &mut Vec<Event>) {
     let mut rest = text;
     while !rest.is_empty() {
@@ -255,7 +287,7 @@ fn autolink_text(text: &str, events: &mut Vec<Event>) {
             }
             url = t;
         }
-        // a bare scheme or "www." with nothing after the dot is not a link
+        // 只有协议头或光秃秃的 www. 不算链接,按原文输出后继续扫描
         let host_part = url.split("://").nth(1).unwrap_or(url);
         if host_part.len() < 3 || !host_part.contains('.') {
             events.push(Event::Text(rest[..start + 4].to_string().into()));
@@ -282,6 +314,11 @@ fn autolink_text(text: &str, events: &mut Vec<Event>) {
     }
 }
 
+/// 把 Markdown 源码渲染为正文 HTML。
+///
+/// 在 pulldown-cmark 的事件流上做三处改写:代码块换成 syntect 高亮,
+/// 公式包上定界符(渲染在页面阶段),链接之外的裸链接成链。
+/// callout 占位符段落在此保持原样,替换由 render_body 完成。
 fn md_to_html(src: &str) -> String {
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
@@ -307,7 +344,8 @@ fn md_to_html(src: &str) -> String {
                 }
                 events.push(Event::Html(highlight(&code, &kind).into()));
             }
-            // KaTeX auto-render picks these delimiters up in the page
+            // 公式不在此渲染:只包上 \( \) 或 \[ \] 定界符,
+            // 页面加载后由 KaTeX auto-render 处理(见 main)
             Event::InlineMath(t) => {
                 events.push(Event::InlineHtml(format!("<span class=\"math\">\\({}\\)</span>", escape_html(&t)).into()));
             }
@@ -329,6 +367,13 @@ fn md_to_html(src: &str) -> String {
     html
 }
 
+/// 读入 Markdown 并生成正文 HTML:剥 front matter,转 callout,
+/// 渲染后把占位符替换为 callout 的 HTML。
+///
+/// with_title 为真时在正文前加一级标题,内容是输入文件的主名,
+/// 对应 Obsidian 导出的文件名标题开关。
+///
+/// 失败:输入文件不存在或不可读时返回 Err。
 fn render_body(input: &Path, with_title: bool) -> Result<String, Box<dyn Error>> {
     let raw = std::fs::read_to_string(input)?;
     let (src, callouts) = convert_callouts(&strip_frontmatter(&raw));
@@ -343,6 +388,11 @@ fn render_body(input: &Path, with_title: bool) -> Result<String, Box<dyn Error>>
     Ok(body)
 }
 
+/// 查找可用的 Chromium 内核浏览器,顺序是与用户文档一致的契约,
+/// 不要随意调换:--chrome 参数,CHROME_PATH 环境变量,Puppeteer
+/// 下载的 Chrome,系统常见安装位置与 PATH 中的命令名。
+///
+/// 失败:全部落空时返回 None,由调用方报错。
 fn find_chrome(explicit: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         if p.exists() {
@@ -355,7 +405,7 @@ fn find_chrome(explicit: Option<PathBuf>) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    // Puppeteer-downloaded Chrome: ~/.cache/puppeteer/chrome/<ver>/<plat>/chrome[.exe]
+    // Puppeteer 下载的 Chrome:~/.cache/puppeteer/chrome/<版本>/<平台>/chrome[.exe]
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)) {
         let base = home.join(".cache").join("puppeteer").join("chrome");
         if let Ok(versions) = std::fs::read_dir(&base) {
@@ -371,7 +421,7 @@ fn find_chrome(explicit: Option<PathBuf>) -> Option<PathBuf> {
             }
         }
     }
-    // Common install locations / PATH names
+    // 系统常见安装位置与 PATH 中的命令名
     let candidates = [
         "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome",
         "microsoft-edge", "msedge",
@@ -399,8 +449,10 @@ fn find_chrome(explicit: Option<PathBuf>) -> Option<PathBuf> {
     None
 }
 
+/// 返回纸张的 (宽, 高),单位英寸,是 CDP printToPDF 的入参要求。
+/// 一律按纵向给出;横向由打印参数的 landscape 标志处理,
+/// 不要在这里交换宽高。未知名称按 A4 处理,调用方负责先校验。
 fn paper_size(format: &str) -> (f64, f64) {
-    // inches, portrait
     match format.to_ascii_uppercase().as_str() {
         "A3" => (11.69, 16.54),
         "A5" => (5.83, 8.27),
@@ -419,7 +471,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let body = render_body(&cli.input, cli.title)?;
     let css = ASSETS.get_file("style.css").unwrap().contents_utf8().unwrap();
 
-    // Stage a temp dir: extracted KaTeX assets + the page itself, loaded via file://
+    // 在临时目录组装页面:解压内嵌资源并写出 index.html,再以 file://
+    // 加载。页面必须有真实文件地址,本地图片与 KaTeX 字体才允许加载;
+    // 目录名带进程号,避免并发运行互相覆盖;用完尽力删除,删不掉不报错。
     let tmp = std::env::temp_dir().join(format!("md2pdf-rs-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
@@ -452,6 +506,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "no Chrome/Chromium/Edge found — install one, set CHROME_PATH, or pass --chrome <path>",
     )?;
 
+    // 参数取值先校验,再启动浏览器,配置错误尽早暴露
     const FORMATS: [&str; 6] = ["A3", "A4", "A5", "LEGAL", "LETTER", "TABLOID"];
     if !FORMATS.contains(&cli.format.to_ascii_uppercase().as_str()) {
         return Err(format!(
@@ -475,6 +530,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         _ => 10.0 / 25.4,
     };
 
+    // 浏览器流程收进闭包:成功与失败都汇合到后面同一点,
+    // 统一做临时目录清理与结果写出
     let result = (|| -> Result<Vec<u8>, Box<dyn Error>> {
         let browser = Browser::new(LaunchOptions {
             headless: true,
@@ -486,7 +543,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         let tab = browser.new_tab()?;
         tab.navigate_to(&path_to_file_url(&page_path))?;
         tab.wait_until_navigated()?;
-        // render math in-page, then give layout a beat (Obsidian sleeps 200 ms too)
+        // 先在页面内渲染公式,再等 300 ms 让字体与布局稳定后打印
+        // (Obsidian 导出同样留了 200 ms 等待)。渲染脚本报错时中止
+        // 转换,不输出带着公式原文的 PDF
         tab.evaluate(
             "renderMathInElement(document.body, { delimiters: [\
                {left: '\\\\(', right: '\\\\)', display: false},\
