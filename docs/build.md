@@ -28,6 +28,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 构建后用仓库样例做冒烟验证:
 
 ```sh
+target/release/md2pdf-rs examples/sample.md --check
 target/release/md2pdf-rs examples/sample.md /tmp/sample.pdf
 target/release/md2pdf-rs examples/gaptest2.md /tmp/gaptest2.pdf
 ```

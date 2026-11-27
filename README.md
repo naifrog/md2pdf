@@ -9,7 +9,10 @@
 ```sh
 md2pdf-rs 笔记.md            # 在当前目录生成 笔记.pdf
 md2pdf-rs 笔记.md 输出.pdf --format A4 --margin default --title
+md2pdf-rs 笔记.md --check    # 只做导出前诊断:公式闭合、表格列数、图片存在性
 ```
+
+导出默认按标题生成 PDF 书签大纲,`--page-numbers` 可加页脚页码。
 
 仓库的 [examples](examples/) 目录有两份可直接试转的样例:`sample.md` 覆盖标题、代码块、表格与 callout,`gaptest2.md` 覆盖 front matter 与公式。
 
