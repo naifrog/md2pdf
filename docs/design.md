@@ -4,7 +4,7 @@
 
 ```text
 Markdown 源码
-  → 剥离 front matter、转换 callout(源码预处理)
+  → 剥离 front matter、转换 callout、提取块级公式(源码预处理)
   → pulldown-cmark 渲染为 HTML,syntect 高亮代码块,公式包上定界符
   → 套入阅读视图样式,组装成临时目录中的完整页面
   → Chromium 加载页面,页内 KaTeX 渲染公式
@@ -20,6 +20,7 @@ Obsidian 的导出本身就跑在 Electron 里,调用的是 Chromium 的 printTo
 pulldown-cmark 负责 CommonMark 与表格、任务列表等扩展。它的能力之外有三处由本程序补齐,都集中在 `src/main.rs`:
 
 - callout 在源码层转换。生成的块级 HTML 若直接混回源码,会被解析器按空行切分,因此先渲染成 HTML 片段,以占位符段落过桥,正文渲染后再替换。
+- 块级公式在源码层提取,同样以占位符段落过桥。若交给解析器,公式里只写一个 `=` 的行会被当成 Setext 标题下划线、只写若干 `-` 的行会被当成分隔线,段落被劈开后整段公式退化为普通文本;提取后公式内容不经过块级解析,直接以 `\[ \]` 定界交给 KaTeX。行内公式仍走解析器的 math 事件。
 - 裸链接成链在事件层手写。pulldown-cmark 没有 linkify,实测开启 GFM 选项也不成链,因此按 GFM 的切分规则扫描文本事件补齐。
 - 公式不在 Rust 侧渲染。KaTeX 的资产只有约 0.6 MB,随二进制内嵌,运行时解压到临时目录,在页面内执行官方的 auto-render。这样避免了在 Rust 侧嵌入 JavaScript 引擎或引入 TeX 排版实现。
 

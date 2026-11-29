@@ -501,14 +501,97 @@ fn diagnose(src: &str, input_dir: &Path) -> Vec<String> {
     issues
 }
 
+/// 提取块级公式:以占位符段落代替 $$...$$ 整段,渲染后再换回。
+///
+/// 块级公式交给 pulldown-cmark 解析有个硬伤:公式内部若有一行
+/// 只写一个 =(或若干 -),会被 CommonMark 当成 Setext 标题
+/// 下划线(或分隔线),段落被劈开,公式整体退化为普通文本,
+/// $$ 便原样出现在 PDF 里。此函数在解析前把块级公式整段摘出,
+/// 与 callout 的占位符手法相同:公式内容不经过 Markdown 块级
+/// 解析,只在页面阶段交给 KaTeX。
+///
+/// 识别范围:行首(容许前导空白)出现 $$ 的块级公式,包括 $$
+/// 与内容同行、跨多行的写法;围栏代码块内的 $$ 不处理。
+/// 未闭合的 $$ 块原样保留,由 diagnose 负责报告,不在此吞掉。
+/// 返回处理后的源码与按占位符序号排列的公式原文。
+fn extract_display_math(src: &str) -> (String, Vec<String>) {
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut maths: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            in_fence = !in_fence;
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        if in_fence || !t.starts_with("$$") {
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        // 进入块级公式:收集自 $$ 起、到下一个 $$ 止的原文
+        let mut content: Vec<String> = Vec::new();
+        let mut raw: Vec<String> = vec![line.to_string()];
+        let rest = &t[2..];
+        let mut closed = false;
+        let mut trailing = String::new();
+        if let Some(end) = rest.find("$$") {
+            content.push(rest[..end].to_string());
+            trailing = rest[end + 2..].to_string();
+            closed = true;
+            i += 1;
+        } else {
+            if !rest.is_empty() {
+                content.push(rest.to_string());
+            }
+            i += 1;
+            while i < lines.len() {
+                let l2 = lines[i];
+                raw.push(l2.to_string());
+                if let Some(end) = l2.find("$$") {
+                    let before = &l2[..end];
+                    if !before.is_empty() {
+                        content.push(before.to_string());
+                    }
+                    trailing = l2[end + 2..].to_string();
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                content.push(l2.to_string());
+                i += 1;
+            }
+        }
+        if !closed {
+            out.extend(raw);
+            break;
+        }
+        maths.push(content.join("\n").trim().to_string());
+        out.push(String::new());
+        out.push(format!("MD2PDFMATH{}", maths.len() - 1));
+        out.push(String::new());
+        if !trailing.trim().is_empty() {
+            out.push(trailing);
+        }
+    }
+    (out.join("\n"), maths)
+}
+
 /// 把 Markdown 源码渲染为正文 HTML。
 ///
 /// 在 pulldown-cmark 的事件流上做三处改写:代码块换成 syntect 高亮,
 /// 公式包上定界符(渲染在页面阶段),链接之外的裸链接成链。
-/// 解析前先经 fix_table_math 转义表格公式内的竖线。
+/// 解析前先提取块级公式(见 extract_display_math),再经
+/// fix_table_math 转义表格公式内的竖线。
 /// callout 占位符段落在此保持原样,替换由 render_body 完成。
 fn md_to_html(src: &str) -> String {
-    let src = &fix_table_math(src);
+    let (extracted, maths) = extract_display_math(src);
+    let src = &fix_table_math(&extracted);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -553,6 +636,12 @@ fn md_to_html(src: &str) -> String {
     }
     let mut html = String::new();
     pulldown_cmark::html::push_html(&mut html, events.into_iter());
+    for (i, m) in maths.iter().enumerate() {
+        html = html.replace(
+            &format!("<p>MD2PDFMATH{i}</p>"),
+            &format!("<div class=\"math\">\\[{}\\]</div>", escape_html(m)),
+        );
+    }
     html
 }
 
